@@ -988,10 +988,27 @@ impl<'a> LockedDependencyBuilder<'a> {
                         } else {
                             None
                         };
+                        // The lock can include a fallback index because lookahead requests
+                        // all of this package's extras together. If the requirement can apply
+                        // to that request, check the fallback when the selected extra conflicts
+                        // or the joint request changes the requirement's marker.
+                        let joint_marker = requirement
+                            .marker
+                            .simplify_extras(expected.provides_extra)
+                            .simplify_not_extras_with(|_| true);
+                        let check_fallback = has_source_forks
+                            || (!joint_marker.is_false()
+                                && (joint_marker != requirement_marker
+                                    || selected_conflict
+                                        .as_ref()
+                                        .and_then(ConflictItem::extra)
+                                        .is_some()));
                         source_marker = source_marker.and(sources.indexes.marker(
                             &dependency.id,
                             inherited,
                             group,
+                            &expected.lock.conflicts,
+                            check_fallback,
                         ));
                     }
                     if let Some(package_marker) = inherited {
@@ -1741,14 +1758,17 @@ impl DependencyIndexes {
         package: &PackageId,
         inherited: Option<MarkerTree>,
         group: Option<(&PackageName, &GroupName)>,
+        conflicts: &Conflicts,
+        check_fallback: bool,
     ) -> MarkerTree {
         let pins = self.pins.get(&package.name);
         let mut selected = MarkerTree::FALSE;
         let mut competing = MarkerTree::FALSE;
-        let mut has_selector = false;
+        let mut check_pins = false;
         let mut group_fallback = false;
         for pin in pins.into_iter().flatten() {
-            has_selector |= pin.in_conflict || pin.group.is_some();
+            check_pins |=
+                check_fallback || pin.in_conflict || (pin.group.is_some() && !conflicts.is_empty());
             if pin.source.as_ref() == Some(&package.source) {
                 if let Some(pin_group) = &pin.group {
                     group_fallback |= group.is_some_and(|group| pin_group.as_ref() == group.into());
@@ -1767,8 +1787,7 @@ impl DependencyIndexes {
                 competing = competing.or(pin.marker);
             }
         }
-        // A group can expose a fallback on other platforms even with just one locked registry.
-        if !has_selector && pins.is_some() {
+        if !check_pins && !group_fallback && pins.is_some() {
             return MarkerTree::TRUE;
         }
         // A group pin can narrow to one platform. Its old registry may lose to an earlier
@@ -5512,15 +5531,25 @@ impl Lock {
                 let requirement_marker = self.requires_python.simplify_markers(requirement_marker);
                 let candidates = self.packages_for_name(&requirement.name);
                 let group = conflict.as_ref().filter(|item| item.group().is_some());
-                if !self.conflicts.is_empty()
-                    && !requirement_marker.is_false()
-                    && (group.is_some()
-                        || conflict.is_none()
-                        || !candidates
-                            .iter()
-                            .map(|candidate| &candidate.id.source)
-                            .filter(|source| matches!(source, Source::Registry(_)))
-                            .all_equal())
+                // A workspace package's locked index can come from lookahead, which
+                // requests all of that package's extras together. Keep pins that apply
+                // to the joint request even if no individual extra selects them.
+                let joint_extra_pin = conflict.is_none()
+                    && self.is_workspace_package(package)
+                    && requirement.marker != requirement.marker.without_extras()
+                    && !self
+                        .requires_python
+                        .simplify_markers(requirement.marker)
+                        .simplify_extras_with(|extra| {
+                            package.optional_dependencies.contains_key(extra)
+                        })
+                        .simplify_not_extras_with(|_| true)
+                        .is_false();
+                if joint_extra_pin
+                    || (!requirement_marker.is_false()
+                        && (conflict.is_none()
+                            || group.is_some()
+                            || Self::has_source_forks(candidates)))
                 {
                     let conflict = conflict.as_ref().filter(|item| {
                         self.conflicts
