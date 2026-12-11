@@ -900,6 +900,7 @@ async fn do_lock(
                     *mismatch,
                     LockSatisfactionError::MismatchedDependencyVersion(..)
                         | LockSatisfactionError::ConflictingDependencySelections(..)
+                        | LockSatisfactionError::MissingIndexMetadata(..)
                 ) =>
         {
             Err(LockError::LockMismatch {
