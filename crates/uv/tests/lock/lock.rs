@@ -25348,6 +25348,214 @@ fn lock_regenerates_dependencies_without_metadata() -> Result<()> {
     Ok(())
 }
 
+/// With `--no-sources`, reuse a metadata-free lock for a dependency between workspace
+/// members and reject it if the dependency moves to a different directory.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_workspace_member_no_sources() -> Result<()> {
+    let server = PackseServer::new("extras/lock-without-metadata.toml");
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url());
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    let pyproject = indoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["member[feature]"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = { workspace = true }
+    "#};
+    pyproject_toml.write_str(pyproject)?;
+    let member_pyproject = indoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0.0"
+
+        [project.optional-dependencies]
+        feature = ["six"]
+    "#};
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(member_pyproject)?;
+
+    context.lock().arg("--no-sources").assert().success();
+
+    // Resolving `six` again would require access to the index or the cache.
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources", "--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    // Leave the old directory in place so its metadata still matches the lock.
+    context
+        .temp_dir
+        .child("new/pyproject.toml")
+        .write_str(member_pyproject)?;
+    pyproject_toml.write_str(&pyproject.replace(r#"["member"]"#, r#"["new"]"#))?;
+
+    uv_snapshot!(context.filters(), context.lock().args(["--no-sources", "--check"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Workspace member `member` has a different path in the lockfile
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    Ok(())
+}
+
+/// Changing the index for `six` must update a metadata-free lock even
+/// when the pin applies only through an inherited extra. The member
+/// declares `six` under `inner`, where `extra != 'inner'` excludes the pin.
+/// Hatchling also emits `six` under `outer`, where the pin applies.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_workspace_recursive_extra_pin() -> Result<()> {
+    let context = uv_test::test_context!("3.13").with_exclude_newer("2025-01-01T00:00:00Z");
+    let private = PackseServer::from_inline_toml(r#"[packages.six.versions."2.0.0"]"#)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.13"
+        dependencies = ["member"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = {{ workspace = true }}
+
+        [[tool.uv.index]]
+        name = "public"
+        url = "https://pypi.org/simple"
+        default = true
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+    "#, private.index_url()})?;
+    context
+        .temp_dir
+        .child("member/src/member/__init__.py")
+        .touch()?;
+    let member = context.temp_dir.child("member/pyproject.toml");
+    let member_pyproject = indoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0.0"
+        dynamic = ["requires-python"]
+
+        [project.optional-dependencies]
+        outer = ["member[inner]"]
+        inner = ["six"]
+
+        [dependency-groups]
+        dev = ["member[outer]"]
+
+        [tool.uv.sources]
+        six = { index = "public", marker = "extra != 'inner'" }
+
+        [build-system]
+        requires = ["hatchling"]
+        build-backend = "hatchling.build"
+    "#};
+    member.write_str(member_pyproject)?;
+
+    context
+        .lock()
+        .args(["--no-sources-package", "member"])
+        .assert()
+        .success();
+
+    member.write_str(&member_pyproject.replace("public", "private"))?;
+    uv_snapshot!(context.filters(), context.lock().args(["--no-sources-package", "member"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Updated six v1.17.0 -> v2.0.0
+    ");
+
+    Ok(())
+}
+
+/// Relock the workspace when `--no-sources` drops a member's pin to the second index.
+/// The project still depends on the local member, but `six` now comes from the first index.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_workspace_index_precedence() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let first = PackseServer::from_inline_toml(r#"[packages.six.versions."1.0.0"]"#)?;
+    let second = PackseServer::from_inline_toml(r#"[packages.six.versions."2.0.0"]"#)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["member"]
+
+        [tool.uv]
+        preview-features = ["lock-without-metadata"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+
+        [tool.uv.sources]
+        member = {{ workspace = true }}
+
+        [[tool.uv.index]]
+        url = "{}"
+
+        [[tool.uv.index]]
+        name = "second"
+        url = "{}"
+        default = true
+    "#, first.index_url(), second.index_url()})?;
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "member"
+        version = "1.0.0"
+        dependencies = ["six"]
+
+        [tool.uv.sources]
+        six = { index = "second" }
+    "#})?;
+
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.lock().arg("--no-sources"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Updated six v2.0.0 -> v1.0.0
+    ");
+
+    Ok(())
+}
+
 /// Root extras do not select a workspace extra that conflicts with its own project node.
 #[cfg(feature = "test-universal")]
 #[test]
