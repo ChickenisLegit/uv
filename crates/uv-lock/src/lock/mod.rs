@@ -980,7 +980,19 @@ impl<'a> LockedDependencyBuilder<'a> {
                         None
                     };
                     if check_indexes {
-                        source_marker = source_marker.and(sources.indexes.marker(&dependency.id));
+                        let group = if let DependencyContext::Group(group) = context
+                            && selected_conflict.is_none()
+                            && !has_source_forks
+                        {
+                            Some((&expected.package.id.name, group))
+                        } else {
+                            None
+                        };
+                        source_marker = source_marker.and(sources.indexes.marker(
+                            &dependency.id,
+                            inherited,
+                            group,
+                        ));
                     }
                     if let Some(package_marker) = inherited {
                         source_marker = source_marker.and(package_marker.only_extras());
@@ -1719,33 +1731,56 @@ struct ScopedIndexPin {
     source: Option<Source>,
     marker: MarkerTree,
     in_conflict: bool,
+    group: Option<ConflictItem>,
 }
 
 impl DependencyIndexes {
     /// Return where an unpinned requirement can use this package's registry.
-    fn marker(&self, package: &PackageId) -> MarkerTree {
+    fn marker(
+        &self,
+        package: &PackageId,
+        inherited: Option<MarkerTree>,
+        group: Option<(&PackageName, &GroupName)>,
+    ) -> MarkerTree {
         let pins = self.pins.get(&package.name);
         let mut selected = MarkerTree::FALSE;
         let mut competing = MarkerTree::FALSE;
-        let mut has_conflict = false;
+        let mut has_selector = false;
+        let mut group_fallback = false;
         for pin in pins.into_iter().flatten() {
-            has_conflict |= pin.in_conflict;
+            has_selector |= pin.in_conflict || pin.group.is_some();
             if pin.source.as_ref() == Some(&package.source) {
+                if let Some(pin_group) = &pin.group {
+                    group_fallback |= group.is_some_and(|group| pin_group.as_ref() == group.into());
+
+                    // Overlapping conflicts can select a group's index before the
+                    // resolver forks on that group. Only inherit the selection when
+                    // the lock distinguishes which conflict branches use this index.
+                    if let Some(inherited) = inherited
+                        && !inherited.only_extras().is_true()
+                    {
+                        selected = selected.or(pin.marker.without_extras().and(inherited));
+                    }
+                }
                 selected = selected.or(pin.marker);
             } else {
                 competing = competing.or(pin.marker);
             }
         }
-        if !has_conflict && pins.is_some() {
+        // A group can expose a fallback on other platforms even with just one locked registry.
+        if !has_selector && pins.is_some() {
             return MarkerTree::TRUE;
         }
-        // A missing provider can supply a pin only if sources are enabled for
-        // this package. In that case, still exclude competing selections.
-        if (self.missing_provider && !self.no_sources.for_package(&package.name))
-            || self
-                .implicit
-                .as_ref()
-                .is_none_or(|indexes| indexes.contains(&package.source))
+        // A group pin can narrow to one platform. Its old registry may lose to an earlier
+        // one elsewhere, or be declared only by the member. An omitted provider cannot
+        // establish which registry serves this group's fallback.
+        let implicit = self.implicit.as_ref().map_or(!group_fallback, |indexes| {
+            indexes.contains(&package.source) && (!group_fallback || indexes.len() == 1)
+        });
+        if implicit
+            || (!group_fallback
+                && self.missing_provider
+                && !self.no_sources.for_package(&package.name))
         {
             competing.negate()
         } else {
@@ -2066,9 +2101,19 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         {
             activation.and(*extra_activation);
         }
-        if let Some(selected) =
-            context.selected_conflict(&self.package.id.name, &self.lock.conflicts)
+        // A group edge only needs coverage when the group is selected. Its index can
+        // introduce a group marker even if the group has no declared conflicts.
+        let selected = if let DependencyContext::Group(group) = context
+            && uv_preview::is_enabled(PreviewFeature::LockWithoutMetadata)
         {
+            Some(ConflictItem::from((
+                self.package.id.name.clone(),
+                group.clone(),
+            )))
+        } else {
+            context.selected_conflict(&self.package.id.name, &self.lock.conflicts)
+        };
+        if let Some(selected) = selected {
             activation.and(UniversalMarker::new(
                 MarkerTree::TRUE,
                 ConflictMarker::from_conflict_item(&selected),
@@ -2427,14 +2472,12 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         &self,
         generated: &[Dependency],
         actual: &[Dependency],
-        parent_marker: UniversalMarker,
+        activation: UniversalMarker,
         context: DependencyContext<'_>,
     ) -> bool {
         if generated.is_empty() && actual.is_empty() {
             return true;
         }
-
-        let activation = self.context_activation_marker(context, parent_marker);
 
         let conflicts = ConflictMarker::from_relevant_conflicts(
             &self.lock.conflicts,
@@ -4375,7 +4418,8 @@ impl Lock {
                 continue;
             }
             let actual = context.dependencies(package);
-            if !complete || !expected.dependencies_match(&generated, actual, parent_marker, context)
+            if !complete
+                || !expected.dependencies_match(&generated, actual, activation_marker, context)
             {
                 return Ok(LockSatisfaction::Mismatch(
                     LockSatisfactionError::MismatchedPackageDependencies(
@@ -5467,13 +5511,16 @@ impl Lock {
                 }
                 let requirement_marker = self.requires_python.simplify_markers(requirement_marker);
                 let candidates = self.packages_for_name(&requirement.name);
+                let group = conflict.as_ref().filter(|item| item.group().is_some());
                 if !self.conflicts.is_empty()
                     && !requirement_marker.is_false()
-                    && !candidates
-                        .iter()
-                        .map(|candidate| &candidate.id.source)
-                        .filter(|source| matches!(source, Source::Registry(_)))
-                        .all_equal()
+                    && (group.is_some()
+                        || conflict.is_none()
+                        || !candidates
+                            .iter()
+                            .map(|candidate| &candidate.id.source)
+                            .filter(|source| matches!(source, Source::Registry(_)))
+                            .all_equal())
                 {
                     let conflict = conflict.as_ref().filter(|item| {
                         self.conflicts
@@ -5498,6 +5545,7 @@ impl Lock {
                             requirement.marker.without_extras()
                         },
                         in_conflict: conflict.is_some(),
+                        group: group.cloned(),
                     };
                     indexes.pins.entry(requirement.name).or_default().push(pin);
                 } else if !marker_is_unreachable(&self.requires_python, requirement.marker) {
@@ -6306,11 +6354,11 @@ impl Lock {
                     continue;
                 }
                 // A group or constraint adds no new choice if the same index already applies
-                // under the same marker without a conflict. Otherwise, the package pins alone
-                // cannot tell us which index applies.
+                // wherever the requirement applies, without a conflict. Otherwise,
+                // the package pins alone cannot tell us which index applies.
                 for pin in pins.iter() {
                     if !pin.in_conflict
-                        && pin.marker == requirement.marker
+                        && requirement.marker.is_disjoint(pin.marker.negate())
                         && let Some(source) = &pin.source
                         && source.satisfies_requirement_source(&requirement.source, root)?
                     {
