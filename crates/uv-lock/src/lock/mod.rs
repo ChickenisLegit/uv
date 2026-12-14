@@ -2047,10 +2047,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             return None;
         }
 
-        let source_conflict = match &requirement.source {
-            RequirementSource::Registry { conflict, .. } => conflict.as_ref(),
-            _ => None,
-        };
+        let source_conflict = requirement.source.index_selector();
         let requested_conflicts = requirement
             .extras
             .iter()
@@ -5645,7 +5642,9 @@ impl Lock {
             };
 
             if let RequirementSource::Registry {
-                index, conflict, ..
+                index,
+                conflict: selector,
+                ..
             } = &requirement.source
             {
                 // Git metadata retains the original index pin even if sources
@@ -5658,11 +5657,11 @@ impl Lock {
                 }
                 let requirement_marker = self.requires_python.simplify_markers(requirement_marker);
                 let candidates = self.packages_for_name(&requirement.name);
-                let group = conflict.as_ref().filter(|item| item.group().is_some());
+                let group = selector.as_ref().filter(|item| item.group().is_some());
                 // A workspace package's locked index can come from lookahead, which
                 // requests all of that package's extras together. Keep pins that apply
                 // to the joint request even if no individual extra selects them.
-                let joint_extra_pin = conflict.is_none()
+                let joint_extra_pin = selector.is_none()
                     && self.is_workspace_package(package)
                     && requirement.marker != requirement.marker.without_extras()
                     && !self
@@ -5675,11 +5674,11 @@ impl Lock {
                         .is_false();
                 if joint_extra_pin
                     || (!requirement_marker.is_false()
-                        && (conflict.is_none()
+                        && (selector.is_none()
                             || group.is_some()
                             || Self::has_source_forks(candidates)))
                 {
-                    let conflict = conflict.as_ref().filter(|item| {
+                    let conflict = selector.as_ref().filter(|item| {
                         self.conflicts
                             .contains(item.package(), item.kind().as_ref())
                     });
