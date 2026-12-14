@@ -239,9 +239,9 @@ dependencies = [
 
 [[package]]
 name = "astral-ini"
-version = "0.0.1"
+version = "0.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24bfed807c1e54bfc16a9e45e0ed0d349622877055e96c92ba5756e2fab7445a"
+checksum = "7fba09e03c11147b9a2ea8050a7efc58b97ad917f7db129369956c970bce592b"
 dependencies = [
  "indexmap",
  "memchr",
@@ -4480,7 +4480,7 @@ checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
 dependencies = [
  "fastrand",
  "tempfile",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
