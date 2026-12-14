@@ -35745,6 +35745,374 @@ fn lock_multiple_index_with_absent_group() -> Result<()> {
     Ok(())
 }
 
+/// The base dependency can select an index before uv processes the group. The group's
+/// Linux pin must still leave the base dependency on the default index elsewhere.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_group_index_platform() -> Result<()> {
+    let default = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0"]"#)?;
+    let cpu = PackseServer::from_inline_toml(r#"[packages.torch.versions."1.0.0+cpu"]"#)?;
+    let context = uv_test::test_context!("3.13")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url())
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["torch"]
+
+        [dependency-groups]
+        cpu = ["torch"]
+
+        [tool.uv.sources]
+        torch = {{ index = "cpu", group = "cpu", marker = "sys_platform == 'linux'" }}
+
+        [[tool.uv.index]]
+        name = "cpu"
+        url = "{}"
+        explicit = true
+    "#, cpu.index_url()})?;
+
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--group")
+        .arg("cpu")
+        .arg("--python-platform")
+        .arg("aarch64-apple-darwin")
+        .arg("--dry-run"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Would download 1 package
+    Would install 1 package
+     + torch==1.0.0
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--group")
+        .arg("cpu")
+        .arg("--python-platform")
+        .arg("x86_64-unknown-linux-gnu")
+        .arg("--dry-run"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would use project environment at: .venv
+    Would download 1 package
+    Would install 1 package
+     + torch==1.0.0+cpu
+    ");
+
+    Ok(())
+}
+
+/// The index pin for `other` leaves Linux in the fallback fork only below
+/// the project's Python lower bound. uv must not query the default index
+/// for the Linux-only dependency `internal`.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_metadata_free_index_fallback_requires_python() -> Result<()> {
+    let public = PackseServer::from_inline_toml(r#"[packages.other.versions."1.0.0"]"#)?;
+    let private = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.internal.versions."1.0.0"]
+        [packages.other.versions."2.0.0"]
+    "#})?;
+    let default = MockServer::start().await;
+    Mock::given(path("/simple/other/"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}other/", public.index_url())),
+        )
+        .mount(&default)
+        .await;
+    Mock::given(path("/simple/internal/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&default)
+        .await;
+
+    let context = uv_test::test_context!("3.13")
+        .with_env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("{}/simple/", default.uri()),
+        )
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["internal; sys_platform == 'linux'", "other"]
+
+        [dependency-groups]
+        dev = [
+            "internal; sys_platform == 'linux' and python_version >= '3.13'",
+            "other; sys_platform == 'linux' and python_version >= '3.13'",
+        ]
+
+        [tool.uv.sources]
+        internal = {{ index = "private", group = "dev" }}
+        other = {{ index = "private", group = "dev" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+    "#, private.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A group pin covering every supported Python version must keep `internal` off
+/// the default index, even when combining workspace requirements loses the
+/// adjacent exclusions for Python 3.14 and 3.15.0.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_metadata_free_index_excluded_python() -> Result<()> {
+    let private = PackseServer::from_inline_toml(r#"[packages.internal.versions."1.0.0"]"#)?;
+    let default = MockServer::start().await;
+    Mock::given(path("/simple/internal/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&default)
+        .await;
+
+    let context = uv_test::test_context!("3.13")
+        .with_env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("{}/simple/", default.uri()),
+        )
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12, !=3.14.*, !=3.15.0"
+        dependencies = ["internal"]
+
+        [dependency-groups]
+        dev = ["internal; python_version != '3.14' and python_full_version != '3.15.0'"]
+
+        [tool.uv.sources]
+        internal = {{ index = "private", group = "dev" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+    "#, private.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A group pin for Linux and macOS covers every Linux request for `internal`.
+/// Even though the pin uses `in` and the dependency uses `==`, uv must never
+/// query the default index for this package.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_metadata_free_index_string_membership() -> Result<()> {
+    let private = PackseServer::from_inline_toml(r#"[packages.internal.versions."1.0.0"]"#)?;
+    let default = MockServer::start().await;
+    Mock::given(path("/simple/internal/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&default)
+        .await;
+
+    let context = uv_test::test_context!("3.13")
+        .with_env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("{}/simple/", default.uri()),
+        )
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["internal; sys_platform == 'linux'"]
+
+        [dependency-groups]
+        dev = ["internal; sys_platform in 'linux,darwin'"]
+
+        [tool.uv.sources]
+        internal = {{ index = "private", group = "dev" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+    "#, private.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The private URL for `internal` covers every path to it. The fallback fork for
+/// `other` excludes Linux x86-64, so it admits the Linux parent and its x86-64
+/// dependency separately. They never apply together in that fork, so uv must
+/// not query the default index for `internal`.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_metadata_free_disjoint_index_path() -> Result<()> {
+    let public = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.parent.versions."1.0.0"]
+        requires = ["internal; platform_machine == 'x86_64'"]
+
+        [packages.other.versions."1.0.0"]
+    "#})?;
+    let private = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.internal.versions."1.0.0"]
+        [packages.other.versions."2.0.0"]
+    "#})?;
+    let default = MockServer::start().await;
+    Mock::given(path("/simple/other/"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}other/", public.index_url())),
+        )
+        .mount(&default)
+        .await;
+    Mock::given(path("/simple/internal/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&default)
+        .await;
+
+    let context = uv_test::test_context!("3.13")
+        .with_env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("{}/simple/", default.uri()),
+        )
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = [
+            "parent @ {} ; sys_platform == 'linux'",
+            "internal @ {} ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+            "other",
+        ]
+
+        [dependency-groups]
+        dev = ["other; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+        [tool.uv.sources]
+        other = {{ index = "private", group = "dev" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+    "#, public.file_url("parent-1.0.0-py3-none-any.whl"),
+        private.file_url("internal-1.0.0-py3-none-any.whl"),
+        private.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// A failed lookup for `internal` on Linux must not invalidate its private index
+/// pin on other platforms. Only `parent` 2.0.0 requires `internal`, so uv can
+/// backtrack to 1.0.0 on Linux.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_index_backtrack() -> Result<()> {
+    let default = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.other.versions."1.0.0"]
+        [packages.parent.versions."1.0.0"]
+        [packages.parent.versions."2.0.0"]
+        requires = ["internal"]
+    "#})?;
+    let private = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.internal.versions."1.0.0"]
+        [packages.other.versions."2.0.0"]
+    "#})?;
+    let context = uv_test::test_context!("3.13")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, default.index_url())
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["other", "parent"]
+
+        [dependency-groups]
+        dev = ["internal; sys_platform != 'linux'", "other; sys_platform == 'linux'"]
+
+        [tool.uv.sources]
+        internal = {{ index = "private", group = "dev" }}
+        other = {{ index = "private", group = "dev" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+    "#, private.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 5 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// A group index that only applies outside `requires-python` must not pin the base dependency.
 #[cfg(feature = "test-universal")]
 #[test]

@@ -82,6 +82,27 @@ impl<T> Default for ForkMap<T> {
 }
 
 impl<T> ForkMap<T> {
+    fn matching_entries<'a>(
+        &'a self,
+        name: &PackageName,
+        env: &ResolverEnvironment,
+    ) -> impl Iterator<Item = &'a Entry<T>> {
+        self.0
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.scope.matches(env))
+    }
+
+    pub(crate) fn matching_markers(
+        &self,
+        name: &PackageName,
+        env: &ResolverEnvironment,
+    ) -> impl Iterator<Item = MarkerTree> {
+        self.matching_entries(name, env)
+            .map(|entry| entry.scope.marker.without_extras())
+    }
+
     /// Associate a value with the [`Requirement`] in a given fork.
     pub(crate) fn add(&mut self, requirement: &Requirement, value: T) {
         self.0
@@ -96,9 +117,7 @@ impl<T> ForkMap<T> {
     /// Returns `true` if the map contains any values for a package that are compatible with the
     /// given fork.
     pub(crate) fn contains(&self, package_name: &PackageName, env: &ResolverEnvironment) -> bool {
-        self.0
-            .get(package_name)
-            .is_some_and(|values| values.iter().any(|entry| entry.scope.matches(env)))
+        self.matching_entries(package_name, env).next().is_some()
     }
 
     /// Returns `true` if the map contains any values for a package.
@@ -112,12 +131,7 @@ impl<T> ForkMap<T> {
     /// are not disjoint with the given fork. Note that this does not imply that the requirement
     /// diverged in the given fork - values from overlapping forks may be combined.
     pub(crate) fn get(&self, package_name: &PackageName, env: &ResolverEnvironment) -> Vec<&T> {
-        let Some(values) = self.0.get(package_name) else {
-            return Vec::new();
-        };
-        values
-            .iter()
-            .filter(|entry| entry.scope.matches(env))
+        self.matching_entries(package_name, env)
             .map(|entry| &entry.value)
             .collect()
     }

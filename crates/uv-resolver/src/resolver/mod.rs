@@ -334,7 +334,7 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
         thread::Builder::new()
             .name("uv-resolver".into())
             .spawn(move || {
-                let result = solver.solve(&requests);
+                let result = solver.solve(&requests, &solver.indexes.fork_markers);
 
                 // This may fail if the main thread returned early due to an error.
                 let _ = tx.send(result);
@@ -353,7 +353,11 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
 
 impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackages> {
     #[instrument(skip_all)]
-    fn solve(self: Arc<Self>, requests: &MetadataRequests) -> Result<ResolverOutput, ResolveError> {
+    fn solve(
+        &self,
+        requests: &MetadataRequests,
+        index_markers: &BTreeSet<MarkerTree>,
+    ) -> Result<ResolverOutput, ResolveError> {
         debug!(
             "Solving with installed Python version: {}",
             self.python_requirement.exact()
@@ -380,27 +384,42 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         // Pending forks keep solver checkpoints; the active branch exclusively owns the arena.
         let mut incompatibility_arena = state.pubgrub.take_incompatibility_arena();
         let mut preferences = self.preferences.clone();
+        let initial = if index_markers.is_empty() {
+            None
+        } else {
+            Some(state.clone())
+        };
         let mut forked_states = self.env.initial_forked_states(state)?;
+
+        // Split before adding dependencies. A later split would inherit both the selected
+        // indexes and parents that may be unreachable outside the pin's marker.
+        for &marker in index_markers {
+            forked_states = forked_states
+                .into_iter()
+                .flat_map(|state| state.split_on_marker(marker))
+                .collect();
+        }
 
         // Apply the same Python-bound scheduling used for dependency-created forks. Since states
         // are popped from the end of the stack, sort lower Python bounds last for `fewest` and
         // higher Python bounds last for `requires-python`. There's no `cmp_upper_bounds` tiebreak
         // here: it counts upper-bounded specifiers among a fork's dependencies, which an initial
         // state doesn't have yet.
-        match (self.options.fork_strategy, self.options.resolution_mode) {
+        let sort_initial = |states: &mut [ForkState<'_>]| match (
+            self.options.fork_strategy,
+            self.options.resolution_mode,
+        ) {
             (ForkStrategy::Fewest, _) | (_, ResolutionMode::Lowest) => {
-                forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env).reverse());
+                states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env).reverse());
             }
             (ForkStrategy::RequiresPython, _) => {
-                forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
+                states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
             }
-        }
+        };
+        sort_initial(&mut forked_states);
         let mut forked_states: Vec<_> = forked_states
             .into_iter()
-            .map(|state| PendingFork {
-                state: Rc::new(state),
-                action: ForkAction::Initial,
-            })
+            .map(PendingFork::initial)
             .collect();
         let mut resolutions = ResolutionGraphBuilder::new(
             self.project.as_ref(),
@@ -721,6 +740,27 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     &state.python_requirement,
                     &state.pubgrub,
                 )?;
+
+                // A parent and its dependency can each match a fork without ever matching
+                // together. Before querying the default index, restart from the root with
+                // one marker from the path applied. Dropping the dependency would cache an
+                // incomplete set of dependencies if another parent needs it later.
+                if let Some(initial) = &initial
+                    && let Some(fallback) =
+                        state.index_fallback(next_id, &forked_deps, &self.indexes, &self.urls)
+                {
+                    let IndexFallback::Split(marker) = fallback else {
+                        return self.solve(requests, &BTreeSet::new());
+                    };
+                    incompatibility_arena = state.pubgrub.take_incompatibility_arena();
+                    // The shared arena must finish pending siblings before it can rewind
+                    // to the root, so queue the fresh states at the bottom of the stack.
+                    let restart = initial.clone().with_env(state.env);
+                    let mut states = restart.split_on_marker(marker);
+                    sort_initial(&mut states);
+                    forked_states.splice(0..0, states.into_iter().map(PendingFork::initial));
+                    continue 'FORK;
+                }
 
                 match forked_deps {
                     ForkedDependencies::Unavailable(reason) => {
@@ -2038,8 +2078,9 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     .metadata(name, version)
                     .ok_or_else(|| ResolveError::UnregisteredTask(format!("{name}=={version}")))?;
 
-                // If the package does not exist in the registry or locally, we cannot fetch its dependencies
-                if self.dependency_mode.is_transitive()
+                // A failed lookup is recorded by name across forks. With index forks,
+                // trust the registered pin above even if another index lacked the package.
+                if self.indexes.fork_markers.is_empty()
                     && self.unavailable_packages.pin().contains_key(name)
                     && self.installed_packages.get_packages(name).is_empty()
                 {
@@ -2930,6 +2971,20 @@ struct PendingFork<'index> {
     action: ForkAction,
 }
 
+impl<'index> PendingFork<'index> {
+    fn initial(state: ForkState<'index>) -> Self {
+        Self {
+            state: Rc::new(state),
+            action: ForkAction::Initial,
+        }
+    }
+}
+
+enum IndexFallback {
+    Split(MarkerTree),
+    RetryWithoutIndexForks,
+}
+
 enum ForkAction {
     Initial,
     Dependencies { fork: Fork, version: Version },
@@ -3382,6 +3437,97 @@ impl<'index> ForkState<'index> {
     fn with_continuation(mut self, continuation: ForkContinuation) -> Self {
         self.continuation = continuation;
         self
+    }
+
+    fn split_on_marker(self, marker: MarkerTree) -> Vec<Self> {
+        let Some((with, without)) = fork_by_marker(&self.env, marker) else {
+            return vec![self];
+        };
+        let python = self.python_requirement.to_marker_tree();
+        let mut states = Vec::new();
+        if without.included_by_marker(python) {
+            states.push(self.clone().with_env(without));
+        }
+        if with.included_by_marker(python) {
+            states.push(self.with_env(with));
+        }
+        states
+    }
+
+    /// Check whether to retry before querying the default index for a dependency
+    /// that may be unreachable through its parent in the current fork.
+    fn index_fallback(
+        &self,
+        parent: Id<PubGrubPackage>,
+        dependencies: &ForkedDependencies,
+        indexes: &Indexes,
+        urls: &Urls,
+    ) -> Option<IndexFallback> {
+        let mut reachability = None;
+        let mut check = |env: &ResolverEnvironment, deps: &[PubGrubDependency]| {
+            deps.iter().find_map(|dep| {
+                let name = dep.package.name()?;
+                if !matches!(dep.source, DependencySource::Unspecified)
+                    || self.fork_indexes.get(name).is_some()
+                    || self.fork_urls.get(name).is_some()
+                {
+                    return None;
+                }
+
+                let marker = dep.package.marker();
+                let (paths, split) = *reachability.get_or_insert_with(|| self.parent_paths(parent));
+                let requested = paths.and(marker);
+                if env.included_by_marker(requested) {
+                    // The marker algebra treats string membership independently of equality.
+                    // Linux can appear to overlap `sys_platform not in 'linux,darwin'`.
+                    // Retry without index forks before falling back from a pin or URL.
+                    if requested.and(env.fork_markers()?).has_string_membership()
+                        && (indexes.contains_key(name) || urls.any_url(name))
+                    {
+                        return Some(IndexFallback::RetryWithoutIndexForks);
+                    }
+                    return None;
+                }
+                // If no parent marker narrows the fork, split on the dependency's marker
+                // so we can drop the side outside the supported Python range.
+                if split.is_none() && self.env.included_by_marker(marker.negate()) {
+                    return Some(IndexFallback::Split(marker));
+                }
+                split.map(IndexFallback::Split)
+            })
+        };
+        match dependencies {
+            ForkedDependencies::Unforked(deps) => check(&self.env, deps),
+            ForkedDependencies::Forked { forks, .. } => forks
+                .iter()
+                .find_map(|fork| check(&fork.env, &fork.dependencies)),
+            ForkedDependencies::Unavailable(_) | ForkedDependencies::RequiresPython(_) => None,
+        }
+    }
+
+    /// Return the environments where the parent is reachable and the first marker that
+    /// restricts an incoming path in this fork.
+    fn parent_paths(&self, parent: Id<PubGrubPackage>) -> (MarkerTree, Option<MarkerTree>) {
+        let mut split = None;
+        let paths = find_environments_where(parent, &self.pubgrub, |id, versions, marker| {
+            // Rejected versions can have different dependencies. Only follow edges
+            // required by the current solution when deciding whether a path exists.
+            let Some(Term::Positive(range)) = self
+                .pubgrub
+                .partial_solution
+                .term_intersection_for_package(id)
+            else {
+                return false;
+            };
+            if !range.subset_of(versions) {
+                return false;
+            }
+            if split.is_none() && self.env.included_by_marker(marker.negate()) {
+                split = Some(marker);
+            }
+            true
+        });
+        (paths.and(self.python_requirement.to_marker_tree()), split)
     }
 
     /// Narrow the environment and Python requirement, invalidating candidates from the parent fork.
@@ -4223,6 +4369,14 @@ fn enrich_dependency_error(
 
 /// Compute the set of markers for which a package is known to be relevant.
 fn find_environments(id: Id<PubGrubPackage>, state: &State<UvDependencyProvider>) -> MarkerTree {
+    find_environments_where(id, state, |_, _, _| true)
+}
+
+fn find_environments_where(
+    id: Id<PubGrubPackage>,
+    state: &State<UvDependencyProvider>,
+    mut include: impl FnMut(Id<PubGrubPackage>, &Range<Version>, MarkerTree) -> bool,
+) -> MarkerTree {
     let package = &state.package_store[id];
     if package.is_root() {
         return MarkerTree::TRUE;
@@ -4271,8 +4425,11 @@ fn find_environments(id: Id<PubGrubPackage>, state: &State<UvDependencyProvider>
                 continue;
             }
 
-            let mut next_environment = state.package_store[child].marker();
-            next_environment = next_environment.and(current_environment);
+            let marker = state.package_store[child].marker();
+            if !include(parent, dependency.dependent_versions, marker) {
+                continue;
+            }
+            let next_environment = marker.and(current_environment);
 
             let entry = environments.entry(child).or_insert(MarkerTree::FALSE);
             let mut combined = *entry;

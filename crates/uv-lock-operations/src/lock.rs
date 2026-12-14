@@ -8,7 +8,8 @@ use uv_cache::{Cache, Refresh};
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_command_support::Printer;
 use uv_configuration::{
-    Concurrency, ExtrasSpecification, Override, PackageOverride, Reinstall, Upgrade,
+    Concurrency, DependencyGroupsWithDefaults, ExtrasSpecification, Override, PackageOverride,
+    Reinstall, Upgrade,
 };
 use uv_dispatch::{BuildDispatch, UniversalState};
 use uv_distribution::{DistributionDatabase, FirstPartyPackages, LoweredExtraBuildDependencies};
@@ -999,6 +1000,18 @@ async fn do_lock(
                 .iter()
                 .map(|requirement| (requirement.name.clone(), requirement.source.clone()))
                 .collect();
+
+            let python_requirement = match target {
+                LockTarget::Workspace(workspace)
+                    if preview.is_enabled(PreviewFeature::LockWithoutMetadata) =>
+                {
+                    let sources =
+                        workspace.requires_python(&DependencyGroupsWithDefaults::none())?;
+                    python_requirement
+                        .with_workspace_requires_python(sources.into_values().flatten().collect())
+                }
+                LockTarget::Workspace(_) | LockTarget::Script(_) => python_requirement,
+            };
 
             // Resolve the requirements.
             let (resolution, _) = uv_resolve_operations::resolve(

@@ -5492,6 +5492,76 @@ fn generate_hashes_no_binary_preview() -> Result<()> {
     Ok(())
 }
 
+/// With the lock preview enabled, universal pip compile must emit only the private
+/// wheel's hash for `internal`. Both indexes serve `internal==1.0.0`, but the project
+/// pins it to the private index on Python 3.12 and `parent` requires it on all
+/// supported versions.
+#[cfg(feature = "test-universal")]
+#[test]
+fn generate_hashes_universal_index_pin() -> Result<()> {
+    let private = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.internal.versions."1.0.0"]
+        sdist = false
+        requires_python = ">=3.10"
+    "#})?;
+    let public = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.internal.versions."1.0.0"]
+        sdist = false
+
+        [packages.parent.versions."1.0.0"]
+        requires = ["internal"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, public.index_url())
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata")
+        .with_filters(
+            private
+                .files()
+                .map(|(filename, hash)| (hash.to_owned(), format!("[PRIVATE:{filename}]"))),
+        )
+        .with_filters(
+            public
+                .files()
+                .map(|(filename, hash)| (hash.to_owned(), format!("[PUBLIC:{filename}]"))),
+        );
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["internal; python_version < '3.13'", "parent @ {}"]
+
+        [tool.uv.sources]
+        internal = {{ index = "private" }}
+
+        [[tool.uv.index]]
+        name = "private"
+        url = "{}"
+        explicit = true
+    "#, public.file_url("parent-1.0.0-py3-none-any.whl"), private.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("pyproject.toml")
+        .arg("--universal")
+        .arg("--generate-hashes")
+        .arg("--no-header")
+        .arg("--no-annotate"), @r"
+    exit_code: 0 (success)
+    ----- stdout -----
+    internal==1.0.0 \
+        --hash=sha256:[PRIVATE:internal-1.0.0-py3-none-any.whl]
+    parent @ http://[LOCALHOST]/files/parent-1.0.0-py3-none-any.whl \
+        --hash=sha256:[PUBLIC:parent-1.0.0-py3-none-any.whl]
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    Ok(())
+}
+
 /// Cutoff exclusions take precedence over binary policies when collecting hashes.
 #[cfg(feature = "test-universal")]
 #[test]

@@ -901,6 +901,13 @@ impl MarkerTree {
         INTERNER.lock().is_disjoint_nontrivial(self.0, other.0)
     }
 
+    /// Return whether the marker uses `in` or `not in` on a string in either direction.
+    pub fn has_string_membership(self) -> bool {
+        INTERNER.shared.contains_variable(self.0, |variable| {
+            matches!(variable, Variable::In { .. } | Variable::Contains { .. })
+        })
+    }
+
     /// Returns whether this marker is unsatisfiable under known environment constraints.
     ///
     /// Known platform exclusions are applied when building the tree. Relationships

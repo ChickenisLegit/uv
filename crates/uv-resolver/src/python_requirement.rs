@@ -1,7 +1,7 @@
 use std::collections::Bound;
 
 use uv_distribution_types::{RequiresPython, RequiresPythonRange};
-use uv_pep440::Version;
+use uv_pep440::{Version, VersionSpecifiers, release_specifiers_to_ranges};
 use uv_pep508::{MarkerEnvironment, MarkerTree};
 use uv_python_interpreter::Interpreter;
 use uv_python_types::PythonVersion;
@@ -19,6 +19,8 @@ pub struct PythonRequirement {
     target: RequiresPython,
     /// The canonical marker representation of the target Python requirement.
     target_marker: MarkerTree,
+    /// Whether the original workspace requirements cover a single Python range.
+    pub(crate) contiguous_workspace_python: bool,
 }
 
 impl PythonRequirement {
@@ -35,6 +37,7 @@ impl PythonRequirement {
             installed,
             target,
             target_marker,
+            contiguous_workspace_python: false,
         }
     }
 
@@ -114,6 +117,16 @@ impl PythonRequirement {
             RequiresPython::greater_than_equal_version(&installed),
             requires_python,
         )
+    }
+
+    /// Record whether the workspace's original `requires-python` declarations intersect
+    /// in a single range. Converting their intersection back to specifiers can lose
+    /// adjacent exclusions such as `!=3.14.*, !=3.15.0`.
+    #[must_use]
+    pub fn with_workspace_requires_python(mut self, specifiers: VersionSpecifiers) -> Self {
+        let ranges = release_specifiers_to_ranges(specifiers);
+        self.contiguous_workspace_python = ranges.iter().nth(1).is_none();
+        self
     }
 
     /// Narrow the [`PythonRequirement`] to the given version, if it's stricter (i.e., greater)
